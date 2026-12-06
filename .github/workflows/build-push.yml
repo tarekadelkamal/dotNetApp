@@ -1,0 +1,116 @@
+# Build the GameZone image and push it to the production Azure Container Registry.
+#
+#   push to main (app files only) -> build, push <acr>/<repository>:<short-sha>
+#   Run workflow (manual)         -> same, for the selected branch
+#
+# Azure login: GitHub OIDC as `github-app-publisher`, which only has AcrPush on
+# the registry. No secrets: every value comes from this repo's `production`
+# environment, where the infra repo's Terraform apply writes them.
+# Tags are immutable: one tag per commit, no :latest, never overwritten.
+name: build-push
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "GameZone/**"
+      - "!GameZone/k8s/**"
+      - "!GameZone/Jenkinsfile"
+      - "!GameZone/docker-compose.yml"
+      - ".github/workflows/build-push.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write # OIDC token for Azure
+  contents: read
+
+concurrency:
+  group: build-push-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The variables live in this environment, and Azure only accepts OIDC
+    # tokens issued for it (repo:<owner>/dotNetApp:environment:production).
+    environment: production
+    env:
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+      IMAGE_REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
+    steps:
+      - name: Check environment variables
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          missing=""
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID ACR_NAME ACR_LOGIN_SERVER IMAGE_REPOSITORY; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the 'production' environment:$missing. The infra repo's Terraform apply writes them."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # Exchanges the Entra token for a registry token; AcrPush is enough.
+      - name: Log in to ACR
+        run: az acr login --name "$ACR_NAME"
+
+      - name: Set image name
+        run: |
+          # registry paths must be lowercase
+          repository="$(echo "$IMAGE_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE=$ACR_LOGIN_SERVER/$repository:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      # A re-run for the same commit never replaces an image that may already be deployed.
+      - name: Check if this commit's image already exists
+        id: exists
+        run: |
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$IMAGE already exists; skipping build and push."
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        if: steps.exists.outputs.found == 'false'
+        working-directory: GameZone
+        run: |
+          docker build --pull \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE" .
+
+      - name: Push
+        if: steps.exists.outputs.found == 'false'
+        run: docker push "$IMAGE"
+
+      - name: Summary
+        env:
+          FOUND: ${{ steps.exists.outputs.found }}
+        run: |
+          if [ "$FOUND" = "true" ]; then status="already existed, not rebuilt"; else status="built and pushed"; fi
+          {
+            echo "### Image $status"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| image | \`$IMAGE\` |"
+            echo "| repository | \`${IMAGE%:*}\` |"
+            echo "| tag | \`${IMAGE##*:}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
