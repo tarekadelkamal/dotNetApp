@@ -4,7 +4,7 @@ app:
   image:
     repository: tarek2020/dotnetapp
     pullPolicy: IfNotPresent
-    tag: "53"
+    tag: "44"
   service:
     type: ClusterIP
     port: 80

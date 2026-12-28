@@ -1,11 +1,15 @@
-# Build the GameZone image and push it to the production Azure Container Registry.
+# Build the GameZone image, push it to the production Azure Container Registry,
+# then point the GitOps repo at it so Argo CD deploys it.
 #
-#   push to main (app files only) -> build, push <acr>/<repository>:<short-sha>
-#   Run workflow (manual)         -> same, for the selected branch
+#   push to main (app files only) -> build, push <acr>/<repository>:<short-sha>,
+#                                    then commit that image to the GitOps values file
+#   Run workflow (manual)         -> same, for the selected branch; the GitOps
+#                                    update runs only for main
 #
 # Azure login: GitHub OIDC as `github-app-publisher`, which only has AcrPush on
-# the registry. No secrets: every value comes from this repo's `production`
-# environment, where the infra repo's Terraform apply writes them.
+# the registry. Every variable comes from this repo's `production` environment,
+# where the infra repo's Terraform apply writes them. The only secret is
+# GITOPS_DEPLOY_KEY (write access to the GitOps repo; see update-gitops).
 # Tags are immutable: one tag per commit, no :latest, never overwritten.
 name: build-push
 
@@ -36,6 +40,9 @@ jobs:
     # The variables live in this environment, and Azure only accepts OIDC
     # tokens issued for it (repo:<owner>/dotNetApp:environment:production).
     environment: production
+    outputs:
+      repository: ${{ steps.image.outputs.repository }} # <ACR_LOGIN_SERVER>/<repository>
+      tag: ${{ steps.image.outputs.tag }}
     env:
       ACR_NAME: ${{ vars.ACR_NAME }}
       ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
@@ -71,10 +78,13 @@ jobs:
         run: az acr login --name "$ACR_NAME"
 
       - name: Set image name
+        id: image
         run: |
           # registry paths must be lowercase
-          repository="$(echo "$IMAGE_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          echo "IMAGE=$ACR_LOGIN_SERVER/$repository:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          repository="$ACR_LOGIN_SERVER/$(echo "$IMAGE_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          tag="${GITHUB_SHA::7}"
+          echo "IMAGE=$repository:$tag" >> "$GITHUB_ENV"
+          { echo "repository=$repository"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
 
       # A re-run for the same commit never replaces an image that may already be deployed.
       - name: Check if this commit's image already exists
@@ -114,3 +124,137 @@ jobs:
             echo "| repository | \`${IMAGE%:*}\` |"
             echo "| tag | \`${IMAGE##*:}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Points the GitOps repo at the image just pushed; Argo CD then deploys it.
+  # Runs only after build-push succeeded. Writes <ACR_LOGIN_SERVER>/<repository>
+  # and the tag into the Helm values file Argo CD reads. Repo, folder, file and
+  # branch come from this repo's `production` environment: the infra repo's
+  # Terraform writes the same values it gives Argo CD, so both always match.
+  # Skipped (not failed) until GITOPS_REPO_URL appears there.
+  update-gitops:
+    name: Update GitOps repo
+    needs: build-push
+    # A manual run on another branch builds an image but never deploys it
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    # One writer at a time: a newer image waits for the previous commit to land
+    concurrency:
+      group: gitops-update-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      GITOPS_REPO_URL: ${{ vars.GITOPS_REPO_URL }}
+      GITOPS_REPO_PATH: ${{ vars.GITOPS_REPO_PATH }}
+      GITOPS_VALUES_FILE: ${{ vars.GITOPS_VALUES_FILE }}
+      GITOPS_TARGET_REVISION: ${{ vars.GITOPS_TARGET_REVISION }}
+      # YAML path of the chart's image block; .repository and .tag are set below it
+      IMAGE_KEY: ${{ vars.GITOPS_IMAGE_KEY || '.app.image' }}
+      IMAGE_REPOSITORY_REF: ${{ needs.build-push.outputs.repository }}
+      IMAGE_TAG: ${{ needs.build-push.outputs.tag }}
+    steps:
+      - name: Check GitOps settings
+        id: settings
+        env:
+          HAS_DEPLOY_KEY: ${{ secrets.GITOPS_DEPLOY_KEY != '' }}
+        run: |
+          if [ -z "$GITOPS_REPO_URL" ]; then
+            echo "::notice::GITOPS_REPO_URL is not set in the 'production' environment, so nothing was deployed. The infra repo's Terraform writes it once GITOPS_REPO_URL is set in the infra repo."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          missing=""
+          for name in GITOPS_REPO_PATH GITOPS_VALUES_FILE GITOPS_TARGET_REVISION IMAGE_REPOSITORY_REF IMAGE_TAG; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ "$HAS_DEPLOY_KEY" != "true" ]; then missing="$missing GITOPS_DEPLOY_KEY(secret)"; fi
+          if [ -n "$missing" ]; then
+            echo "::error::Not set in the 'production' environment:$missing."
+            exit 1
+          fi
+          if ! [[ "$IMAGE_KEY" =~ ^(\.[A-Za-z0-9_-]+)+$ ]]; then
+            echo "::error::GITOPS_IMAGE_KEY must be a YAML path such as .app.image (got '$IMAGE_KEY')."
+            exit 1
+          fi
+          # <owner>/<name> from https://github.com/<owner>/<name>.git or git@github.com:<owner>/<name>.git
+          repo="$(echo "$GITOPS_REPO_URL" | sed -E 's#^(https://[^/]+/|ssh://git@[^/]+/|git@[^:]+:)##; s#/$##; s#\.git$##')"
+          if ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Cannot read <owner>/<repo> from GITOPS_REPO_URL '$GITOPS_REPO_URL'."
+            exit 1
+          fi
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      # The deploy key stays configured for the push below
+      - name: Checkout GitOps repo
+        if: steps.settings.outputs.skip == 'false'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.settings.outputs.repo }}
+          ref: ${{ vars.GITOPS_TARGET_REVISION }}
+          ssh-key: ${{ secrets.GITOPS_DEPLOY_KEY }}
+          path: gitops
+
+      - name: Set image in values file
+        if: steps.settings.outputs.skip == 'false'
+        id: update
+        working-directory: gitops
+        env:
+          GITOPS_REPO: ${{ steps.settings.outputs.repo }}
+        run: |
+          file="$GITOPS_REPO_PATH/$GITOPS_VALUES_FILE"
+          if [ ! -f "$file" ]; then
+            echo "::error::$file not found in $GITOPS_REPO@$GITOPS_TARGET_REVISION (GITOPS_REPO_PATH / GITOPS_VALUES_FILE)."
+            exit 1
+          fi
+          if ! yq -e "${IMAGE_KEY}.tag" "$file" > /dev/null 2>&1; then
+            echo "::error::$file has no ${IMAGE_KEY}.tag. Set GITOPS_IMAGE_KEY in this repo's 'production' environment to the chart's image block (default .app.image)."
+            exit 1
+          fi
+          # The tag stays a quoted string: a short SHA such as 1234567 would otherwise become a number
+          yq "${IMAGE_KEY}.repository = strenv(IMAGE_REPOSITORY_REF) | ${IMAGE_KEY}.tag = strenv(IMAGE_TAG) | ${IMAGE_KEY}.tag style=\"double\"" \
+            "$file" > "$RUNNER_TEMP/values.yaml"
+          # Apply only the changed lines, so blank lines and layout stay as they are
+          diff -U0 -w -b --ignore-blank-lines "$file" "$RUNNER_TEMP/values.yaml" > "$RUNNER_TEMP/image.patch" || [ $? -eq 1 ]
+          if [ -s "$RUNNER_TEMP/image.patch" ]; then patch --quiet "$file" < "$RUNNER_TEMP/image.patch"; fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          git diff -- "$file"
+
+      - name: Commit and push
+        if: steps.settings.outputs.skip == 'false'
+        working-directory: gitops
+        env:
+          FILE: ${{ steps.update.outputs.file }}
+          GITOPS_REPO: ${{ steps.settings.outputs.repo }}
+        run: |
+          if git diff --quiet -- "$FILE"; then
+            echo "::notice::$FILE already points to $IMAGE_REPOSITORY_REF:$IMAGE_TAG; nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "Deploy ${IMAGE_REPOSITORY_REF##*/}:$IMAGE_TAG" \
+            -m "Image: $IMAGE_REPOSITORY_REF:$IMAGE_TAG" \
+            -m "Built from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA" -- "$FILE"
+          # Someone else may have pushed in the meantime: rebase on top and retry
+          for attempt in 1 2 3; do
+            if git push --quiet origin "HEAD:$GITOPS_TARGET_REVISION"; then
+              {
+                echo "### GitOps repo updated"
+                echo ""
+                echo "| | |"
+                echo "|---|---|"
+                echo "| image | \`$IMAGE_REPOSITORY_REF:$IMAGE_TAG\` |"
+                echo "| file | \`$GITOPS_REPO/$FILE\` |"
+                echo "| branch | \`$GITOPS_TARGET_REVISION\` |"
+                echo "| commit | \`$(git rev-parse --short HEAD)\` |"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt); rebasing on $GITOPS_TARGET_REVISION."
+            git pull --quiet --rebase origin "$GITOPS_TARGET_REVISION"
+          done
+          echo "::error::Could not push to $GITOPS_REPO@$GITOPS_TARGET_REVISION after 3 attempts."
+          exit 1
