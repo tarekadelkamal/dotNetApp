@@ -129,16 +129,22 @@ jobs:
 
   # Opens a pull request in the GitOps repo that points production at the image
   # just pushed. Nothing deploys until someone merges it; Argo CD then syncs the
-  # target branch. Runs only after build-push succeeded. Writes
-  # <ACR_LOGIN_SERVER>/<repository> and the tag into the Helm values file Argo CD
-  # reads. Repo, folder, file and target branch come from this repo's `production`
-  # environment: the infra repo's Terraform writes the same values it gives
-  # Argo CD, so both always match.
+  # target branch. Runs only after build-push succeeded. Repo, folder, Argo CD's
+  # values file and target branch come from this repo's `production` environment:
+  # the infra repo's Terraform writes the same values it gives Argo CD, so both
+  # always match.
   #
-  # One pull request per environment and image, from the branch
-  # deploy/production/<image>: each build resets that branch from the target
-  # branch, so the open pull request always holds the newest image and never
-  # conflicts. Close it to skip an image; the next build opens a new one.
+  # Values files: writes <ACR_LOGIN_SERVER>/<repository> and the tag into each
+  # environment's file (IMAGE_VALUES_FILES: values-production.yaml and
+  # values-staging.yaml), never into the chart's values.yaml, which only holds
+  # the defaults those files override. The list must include GITOPS_VALUES_FILE,
+  # the file Argo CD deploys production from, or the job fails: otherwise merging
+  # would deploy nothing.
+  #
+  # One pull request per image, from the branch deploy/<image>: each build resets
+  # that branch from the target branch, so the open pull request always holds the
+  # newest image and never conflicts. Close it to skip an image; the next build
+  # opens a new one.
   #
   # GitHub access: a GitHub App installed only on the GitOps repo, with Contents
   # and Pull requests read and write. Each run gets a one-hour token limited to
@@ -166,6 +172,9 @@ jobs:
       GITOPS_VALUES_FILE: ${{ vars.GITOPS_VALUES_FILE }}
       GITOPS_TARGET_REVISION: ${{ vars.GITOPS_TARGET_REVISION }}
       GITOPS_APP_CLIENT_ID: ${{ vars.GITOPS_APP_CLIENT_ID }}
+      # Values files in GITOPS_REPO_PATH that get the new image, comma or space
+      # separated. GITOPS_IMAGE_VALUES_FILES (set by hand) overrides the default.
+      IMAGE_VALUES_FILES: ${{ vars.GITOPS_IMAGE_VALUES_FILES || 'values-production.yaml values-staging.yaml' }}
       # YAML path of the chart's image block; .repository and .tag are set below it
       IMAGE_KEY: ${{ vars.GITOPS_IMAGE_KEY || '.app.image' }}
       IMAGE_REPOSITORY_REF: ${{ needs.build-push.outputs.repository }}
@@ -194,6 +203,22 @@ jobs:
             echo "::error::GITOPS_IMAGE_KEY must be a YAML path such as .app.image (got '$IMAGE_KEY')."
             exit 1
           fi
+          read -r -a files <<< "$(tr ',\n\t' '   ' <<< "$IMAGE_VALUES_FILES")"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::GITOPS_IMAGE_VALUES_FILES lists no values files."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            if ! [[ "$f" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*\.ya?ml$ ]] || [[ "$f" == *..* ]]; then
+              echo "::error::GITOPS_IMAGE_VALUES_FILES: '$f' must be a .yaml or .yml file relative to GITOPS_REPO_PATH (no leading / or ./, no ..)."
+              exit 1
+            fi
+          done
+          # Merging must deploy the image: Argo CD's file has to be one of them
+          if [[ " ${files[*]} " != *" $GITOPS_VALUES_FILE "* ]]; then
+            echo "::error::Argo CD deploys production from '$GITOPS_VALUES_FILE', which is not among the files this job updates (${files[*]}). Set GITOPS_VALUES_FILE to values-production.yaml in the infra repo's 'production' environment and apply, or add '$GITOPS_VALUES_FILE' to GITOPS_IMAGE_VALUES_FILES here."
+            exit 1
+          fi
           # <owner>/<name> from https://github.com/<owner>/<name>.git or git@github.com:<owner>/<name>.git
           repo="$(echo "$GITOPS_REPO_URL" | sed -E 's#^(https://[^/]+/|ssh://git@[^/]+/|git@[^:]+:)##; s#/$##; s#\.git$##')"
           if ! [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -204,6 +229,7 @@ jobs:
             echo "repo=$repo"
             echo "owner=${repo%%/*}"
             echo "name=${repo##*/}"
+            echo "files=${files[*]}"
             echo "skip=false"
           } >> "$GITHUB_OUTPUT"
 
@@ -231,55 +257,67 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           path: gitops
 
-      - name: Set image in values file
+      - name: Set image in values files
         if: steps.settings.outputs.skip == 'false'
         id: update
         working-directory: gitops
         env:
           GITOPS_REPO: ${{ steps.settings.outputs.repo }}
+          FILES: ${{ steps.settings.outputs.files }}
         run: |
-          file="$GITOPS_REPO_PATH/$GITOPS_VALUES_FILE"
-          if [ ! -f "$file" ]; then
-            echo "::error::$file not found in $GITOPS_REPO@$GITOPS_TARGET_REVISION (GITOPS_REPO_PATH / GITOPS_VALUES_FILE)."
-            exit 1
-          fi
-          if ! yq -e "${IMAGE_KEY}.tag" "$file" > /dev/null 2>&1; then
-            echo "::error::$file has no ${IMAGE_KEY}.tag. Set GITOPS_IMAGE_KEY in this repo's 'production' environment to the chart's image block (default .app.image)."
-            exit 1
-          fi
-          # What the target branch deploys now, for the pull request description
-          current="$(yq "${IMAGE_KEY}.repository" "$file"):$(yq "${IMAGE_KEY}.tag" "$file")"
-          # The tag stays a quoted string: a short SHA such as 1234567 would otherwise become a number
-          yq "${IMAGE_KEY}.repository = strenv(IMAGE_REPOSITORY_REF) | ${IMAGE_KEY}.tag = strenv(IMAGE_TAG) | ${IMAGE_KEY}.tag style=\"double\"" \
-            "$file" > "$RUNNER_TEMP/values.yaml"
-          # Apply only the changed lines, so blank lines and layout stay as they are
-          diff -U0 -w -b --ignore-blank-lines "$file" "$RUNNER_TEMP/values.yaml" > "$RUNNER_TEMP/image.patch" || [ $? -eq 1 ]
-          if [ -s "$RUNNER_TEMP/image.patch" ]; then patch --quiet "$file" < "$RUNNER_TEMP/image.patch"; fi
-          { echo "file=$file"; echo "current=$current"; } >> "$GITHUB_OUTPUT"
-          git diff -- "$file"
+          read -r -a files <<< "$FILES"
+          image="$IMAGE_REPOSITORY_REF:$IMAGE_TAG"
+          paths=()
+          # One table row per file (file, image now, image after merge) for the pull request
+          : > "$RUNNER_TEMP/image-rows.md"
+          for name in "${files[@]}"; do
+            file="$GITOPS_REPO_PATH/$name"
+            if [ ! -f "$file" ]; then
+              echo "::error::$file not found in $GITOPS_REPO@$GITOPS_TARGET_REVISION (GITOPS_REPO_PATH / GITOPS_IMAGE_VALUES_FILES)."
+              exit 1
+            fi
+            if ! yq -e "${IMAGE_KEY}.tag" "$file" > /dev/null 2>&1; then
+              echo "::error::$file has no ${IMAGE_KEY}.tag. Set GITOPS_IMAGE_KEY in this repo's 'production' environment to the chart's image block (default .app.image)."
+              exit 1
+            fi
+            current="$(yq "${IMAGE_KEY}.repository" "$file"):$(yq "${IMAGE_KEY}.tag" "$file")"
+            # The tag stays a quoted string: a short SHA such as 1234567 would otherwise become a number
+            yq "${IMAGE_KEY}.repository = strenv(IMAGE_REPOSITORY_REF) | ${IMAGE_KEY}.tag = strenv(IMAGE_TAG) | ${IMAGE_KEY}.tag style=\"double\"" \
+              "$file" > "$RUNNER_TEMP/values.yaml"
+            # Apply only the changed lines, so blank lines and layout stay as they are
+            diff -U0 -w -b --ignore-blank-lines "$file" "$RUNNER_TEMP/values.yaml" > "$RUNNER_TEMP/image.patch" || [ $? -eq 1 ]
+            if [ -s "$RUNNER_TEMP/image.patch" ]; then patch --quiet "$file" < "$RUNNER_TEMP/image.patch"; fi
 
-      # Pushes deploy/production/<image> and opens a pull request from it to the
-      # target branch, or updates the one already open. GitHub REST API through
-      # `gh api` (preinstalled on the runner).
+            note=""
+            if [ "$name" = "$GITOPS_VALUES_FILE" ]; then note=" (production: Argo CD deploys this)"; fi
+            echo "| \`$file\`$note | \`$current\` | \`$image\` |" >> "$RUNNER_TEMP/image-rows.md"
+            paths+=("$file")
+          done
+          echo "paths=${paths[*]}" >> "$GITHUB_OUTPUT"
+          git diff -- "${paths[@]}"
+
+      # Pushes deploy/<image> and opens a pull request from it to the target
+      # branch, or updates the one already open. GitHub REST API through `gh api`
+      # (preinstalled on the runner).
       - name: Open or update pull request
         if: steps.settings.outputs.skip == 'false'
         working-directory: gitops
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           APP_SLUG: ${{ steps.token.outputs.app-slug }}
-          FILE: ${{ steps.update.outputs.file }}
-          CURRENT_IMAGE: ${{ steps.update.outputs.current }}
+          PATHS: ${{ steps.update.outputs.paths }}
           GITOPS_REPO: ${{ steps.settings.outputs.repo }}
           GITOPS_OWNER: ${{ steps.settings.outputs.owner }}
         run: |
+          read -r -a paths <<< "$PATHS"
           image="$IMAGE_REPOSITORY_REF:$IMAGE_TAG"
-          if git diff --quiet -- "$FILE"; then
-            echo "::notice::$GITOPS_TARGET_REVISION already deploys $image; no pull request needed."
+          if git diff --quiet -- "${paths[@]}"; then
+            echo "::notice::Every values file on $GITOPS_TARGET_REVISION already has $image; no pull request needed."
             exit 0
           fi
 
           name="${IMAGE_REPOSITORY_REF##*/}"
-          branch="deploy/production/$name"
+          branch="deploy/$name"
           title="Deploy $name:$IMAGE_TAG to production"
           source_commit="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
@@ -292,19 +330,18 @@ jobs:
 
           # The branch belongs to this workflow: reset it from the target branch every time
           git switch --quiet -C "$branch"
-          git commit --quiet -m "$title" -m "Image: $image" -m "Built from $source_commit" -- "$FILE"
+          git commit --quiet -m "$title" -m "Image: $image" -m "Built from $source_commit" -- "${paths[@]}"
           git push --quiet --force origin "HEAD:refs/heads/$branch"
 
           {
-            echo "Merging this deploys a new image to **production**: Argo CD syncs \`$GITOPS_TARGET_REVISION\` after the merge."
+            echo "Merging this deploys a new image to **production**: Argo CD syncs \`$GITOPS_TARGET_REVISION\` after the merge and deploys \`$GITOPS_VALUES_FILE\`. The other files get the same image."
             echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| now | \`$CURRENT_IMAGE\` |"
-            echo "| after merge | \`$image\` |"
-            echo "| file | \`$FILE\` |"
-            echo "| source commit | $source_commit |"
-            echo "| build | $run_url |"
+            echo "| file | now | after merge |"
+            echo "|---|---|---|"
+            cat "$RUNNER_TEMP/image-rows.md"
+            echo ""
+            echo "Source commit: $source_commit"
+            echo "Build: $run_url"
             echo ""
             echo "The app repo's build-push workflow manages \`$branch\`: each new build replaces its commit, and this pull request then shows the newest image. Close it to skip this image."
           } > "$RUNNER_TEMP/pr-body.md"
@@ -324,11 +361,11 @@ jobs:
           {
             echo "### GitOps pull request $action"
             echo ""
-            echo "| | |"
-            echo "|---|---|"
-            echo "| pull request | $url |"
-            echo "| image | \`$image\` |"
-            echo "| replaces | \`$CURRENT_IMAGE\` |"
-            echo "| file | \`$GITOPS_REPO/$FILE\` |"
-            echo "| branch | \`$branch\` → \`$GITOPS_TARGET_REVISION\` |"
+            echo "Pull request: $url"
+            echo ""
+            echo "Branch: \`$branch\` → \`$GITOPS_REPO@$GITOPS_TARGET_REVISION\`"
+            echo ""
+            echo "| file | now | after merge |"
+            echo "|---|---|---|"
+            cat "$RUNNER_TEMP/image-rows.md"
           } >> "$GITHUB_STEP_SUMMARY"
