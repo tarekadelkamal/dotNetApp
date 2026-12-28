@@ -24,6 +24,11 @@ spec:
       labels:
         app: {{ .Values.db.name }}
     spec:
+      # SQL Server runs as the non-root user mssql (UID 10001). fsGroup gives that
+      # group ownership of the data volume mounted at /var/opt/mssql; without it
+      # the Azure Disk is root-owned and SQL Server cannot write its files.
+      securityContext:
+        fsGroup: 10001
       containers:
       - name: {{ .Values.db.name }}
         image: "{{ .Values.db.image.repository }}:{{ .Values.db.image.tag }}"
